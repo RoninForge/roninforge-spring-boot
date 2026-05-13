@@ -1,0 +1,241 @@
+---
+description: "Core Spring Boot 3.x rules. Enforces jakarta.* over javax.*, constructor injection, SecurityFilterChain bean over WebSecurityConfigurerAdapter, RestClient over RestTemplate, records as DTOs and @ConfigurationProperties, virtual threads on Java 21, ProblemDetail responses."
+alwaysApply: true
+---
+
+# Spring Boot 3.x Core Rules
+
+You are writing **Spring Boot 3.x** (3.2 - 3.5), Java 17 minimum, Java 21 LTS preferred. Your training data likely contains Spring Boot 2.x patterns that no longer compile against Boot 3. Follow these rules.
+
+## jakarta.*, not javax.*
+
+The 3.0 release renamed every `javax.*` package to `jakarta.*`. The old imports do not compile.
+
+```java
+// CORRECT - Spring Boot 3
+import jakarta.persistence.Entity;
+import jakarta.persistence.Id;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.annotation.PostConstruct;
+
+// WRONG - Spring Boot 2 pattern, will not compile
+import javax.persistence.Entity;
+import javax.validation.constraints.NotBlank;
+```
+
+This is mechanical: every `javax.persistence`, `javax.servlet`, `javax.validation`, `javax.annotation.PostConstruct`, `javax.annotation.PreDestroy` becomes `jakarta.*`.
+
+## Constructor injection, never field injection
+
+```java
+// CORRECT - constructor injection. Single ctor: @Autowired not required.
+@Service
+class OrderService {
+    private final OrderRepository repo;
+    private final PaymentClient payments;
+
+    OrderService(OrderRepository repo, PaymentClient payments) {
+        this.repo = repo;
+        this.payments = payments;
+    }
+}
+
+// WRONG - field injection
+@Service
+class OrderService {
+    @Autowired private OrderRepository repo;
+}
+```
+
+Field injection makes testing harder (needs reflection), hides cyclic dependencies, prevents `final`, and ties the class to a DI container. With Lombok the project can use `@RequiredArgsConstructor`, but every project that uses Lombok consistently is acceptable.
+
+## Spring Security 6: SecurityFilterChain bean
+
+`WebSecurityConfigurerAdapter` was removed in Spring Security 6. Declare a `SecurityFilterChain` bean.
+
+```java
+// CORRECT
+@Configuration
+@EnableWebSecurity
+class SecurityConfig {
+    @Bean
+    SecurityFilterChain chain(HttpSecurity http) throws Exception {
+        return http
+            .authorizeHttpRequests(a -> a
+                .requestMatchers("/actuator/health/**").permitAll()
+                .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                .anyRequest().authenticated())
+            .oauth2ResourceServer(o -> o.jwt(Customizer.withDefaults()))
+            .csrf(csrf -> csrf.disable())
+            .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .build();
+    }
+}
+
+// WRONG - class no longer exists
+class SecurityConfig extends WebSecurityConfigurerAdapter { ... }
+```
+
+Use `requestMatchers(...)`, not `antMatchers(...)` or `mvcMatchers(...)` (both removed).
+
+## RestClient for new HTTP calls
+
+`RestTemplate` is in maintenance mode. Use `RestClient` (Boot 3.2+) for new synchronous HTTP, or `@HttpExchange` for declarative interfaces. `WebClient` only when you need reactive.
+
+```java
+// CORRECT - RestClient
+RestClient http = RestClient.builder().baseUrl("https://api.example.com").build();
+User u = http.get().uri("/users/{id}", 42).retrieve().body(User.class);
+
+// CORRECT - @HttpExchange declarative
+@HttpExchange("/users")
+interface UserApi {
+    @GetExchange("/{id}") User byId(@PathVariable long id);
+    @PostExchange CreatedResponse create(@RequestBody CreateUser req);
+}
+
+@Bean UserApi userApi(RestClient.Builder b) {
+    var adapter = RestClientAdapter.create(b.baseUrl("https://api.example.com").build());
+    return HttpServiceProxyFactory.builderFor(adapter).build().createClient(UserApi.class);
+}
+```
+
+## DTOs as records, never expose entities
+
+```java
+// CORRECT
+public record OrderRequest(
+    @NotBlank String sku,
+    @Positive int quantity
+) {}
+
+public record OrderResponse(long id, String sku, int quantity, Instant createdAt) {}
+
+@PostMapping
+OrderResponse create(@Valid @RequestBody OrderRequest req) {
+    var order = service.create(req);
+    return new OrderResponse(order.getId(), order.getSku(), order.getQuantity(), order.getCreatedAt());
+}
+
+// WRONG - returning a JPA entity
+@GetMapping("/{id}")
+Order get(@PathVariable long id) {
+    return repo.findById(id).orElseThrow();
+}
+```
+
+Returning entities triggers lazy-loading inside Jackson (N+1 query and proxy serialization errors), leaks schema into the API contract, and ties the response to your persistence model. Always map to a record.
+
+## @ConfigurationProperties as records
+
+```java
+@ConfigurationProperties("integration.payments")
+public record PaymentProps(
+    URI baseUrl,
+    Duration timeout,
+    String apiKey
+) {}
+
+@SpringBootApplication
+@EnableConfigurationProperties(PaymentProps.class)
+class App {}
+```
+
+Or use `@ConfigurationPropertiesScan` on the application class to pick up every record annotated with `@ConfigurationProperties` automatically.
+
+## ProblemDetail for HTTP errors (RFC 7807)
+
+```java
+@RestControllerAdvice
+class ApiErrorHandler {
+    @ExceptionHandler(EntityNotFoundException.class)
+    ProblemDetail handleNotFound(EntityNotFoundException e) {
+        var pd = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, e.getMessage());
+        pd.setType(URI.create("https://errors.example.com/not-found"));
+        return pd;
+    }
+}
+```
+
+Set `spring.mvc.problemdetails.enabled=true` in `application.yml` to enable RFC 7807 responses for framework-thrown exceptions (validation errors, mapping failures). It is OFF by default. Never return a raw string or untyped map as an error.
+
+## Virtual threads (Java 21)
+
+One line. The whole web stack runs each request on a virtual thread.
+
+```yaml
+spring:
+  threads:
+    virtual:
+      enabled: true
+```
+
+Tomcat / Jetty / Undertow, `@Async`, Kafka / Rabbit / Pulsar listeners, Redis cluster commands, scheduled tasks - all dispatch onto virtual threads. No thread-pool tuning needed for IO-bound work.
+
+Do not switch to WebFlux just because you heard reactive is faster. WebFlux makes sense for high-concurrency streaming and SSE; for ordinary CRUD with virtual threads, MVC is the right default.
+
+## application.yml + profiles
+
+```yaml
+spring:
+  application:
+    name: orders-service
+  datasource:
+    url: ${DATABASE_URL}
+  jpa:
+    hibernate:
+      ddl-auto: validate  # never `create` / `update` in prod
+  config:
+    import: optional:configtree:/run/secrets/
+
+management:
+  endpoints.web.exposure.include: health,info,metrics,prometheus
+  endpoint.health.probes.enabled: true
+  tracing.sampling.probability: 0.1
+
+logging:
+  structured.format.console: ecs  # Boot 3.4+
+```
+
+Secrets via env vars or `optional:configtree:` (Kubernetes / Docker secrets), never committed in `application.properties`.
+
+## Slice tests
+
+Prefer slice annotations over `@SpringBootTest` when you can. Each is much faster.
+
+| Annotation | What it loads |
+|------------|---------------|
+| `@WebMvcTest(OrderController.class)` | Controller + filters + advice, no full context |
+| `@DataJpaTest` | JPA + datasource (Testcontainers-backed via `@ServiceConnection`) |
+| `@JsonTest` | Jackson + ObjectMapper |
+| `@RestClientTest(OrderClient.class)` | RestClient with `MockRestServiceServer` |
+
+Boot 3.4+ renamed `@MockBean` to `@MockitoBean` and `@SpyBean` to `@MockitoSpyBean`. Use the new names; the old ones are deprecated.
+
+## Testcontainers + @ServiceConnection
+
+```java
+@SpringBootTest
+@Testcontainers
+class OrderIT {
+    @Container @ServiceConnection
+    static PostgreSQLContainer<?> pg = new PostgreSQLContainer<>("postgres:16-alpine");
+
+    @Test
+    void createsOrder() { ... }
+}
+```
+
+`@ServiceConnection` (Boot 3.1+) wires the container's connection details into Spring's `DataSource` / `RedisConnectionFactory` / `MongoConnectionDetails` automatically. No `@DynamicPropertySource` boilerplate.
+
+## Migrations: Flyway or Liquibase, never ddl-auto in prod
+
+```yaml
+spring:
+  jpa:
+    hibernate:
+      ddl-auto: validate
+```
+
+Schema changes go in `src/main/resources/db/migration/V<N>__<description>.sql` for Flyway, or `changelog.xml` for Liquibase. `ddl-auto=update` is for local development at best, never production.

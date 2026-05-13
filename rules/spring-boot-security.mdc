@@ -1,0 +1,165 @@
+---
+description: "Spring Security 6 patterns for Spring Boot 3: SecurityFilterChain bean, JWT resource server, OAuth2, requestMatchers, method security, CORS, CSRF."
+globs: ["**/*Security*.java", "**/*Config*.java", "**/security/**/*.java"]
+---
+
+# Spring Boot 3 + Spring Security 6
+
+## Filter chain via a `SecurityFilterChain` bean
+
+The 6.x configuration model is bean-based - no `WebSecurityConfigurerAdapter`.
+
+```java
+@Configuration
+@EnableWebSecurity
+@EnableMethodSecurity  // enables @PreAuthorize / @PostAuthorize
+class SecurityConfig {
+
+    @Bean
+    SecurityFilterChain api(HttpSecurity http) throws Exception {
+        return http
+            .securityMatcher("/api/**")
+            .authorizeHttpRequests(a -> a
+                .requestMatchers(HttpMethod.GET, "/api/public/**").permitAll()
+                .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                .anyRequest().authenticated())
+            .oauth2ResourceServer(o -> o.jwt(Customizer.withDefaults()))
+            .csrf(csrf -> csrf.disable())  // stateless JWT API
+            .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .build();
+    }
+}
+```
+
+`securityMatcher` scopes a chain to a path prefix. Multiple chains can coexist - one for `/api/**` (JWT bearer, stateless) and one for the rest (form login, sessions, CSRF on).
+
+## JWT resource server, one-liner config
+
+```yaml
+spring:
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: https://auth.example.com/realms/main
+```
+
+The `issuer-uri` enables automatic JWKS fetching and validation. No custom `JwtDecoder` bean needed for the common case.
+
+To map claims to Spring authorities:
+
+```java
+@Bean
+JwtAuthenticationConverter jwtConverter() {
+    var roles = new JwtGrantedAuthoritiesConverter();
+    roles.setAuthoritiesClaimName("roles");
+    roles.setAuthorityPrefix("ROLE_");
+    var c = new JwtAuthenticationConverter();
+    c.setJwtGrantedAuthoritiesConverter(roles);
+    return c;
+}
+```
+
+## Method security with @PreAuthorize
+
+```java
+@Service
+class OrderService {
+
+    @PreAuthorize("hasRole('ADMIN') or #userId == authentication.principal.subject")
+    public Order get(long userId, long orderId) { ... }
+
+    @PreAuthorize("hasRole('ADMIN')")
+    public void delete(long orderId) { ... }
+}
+```
+
+`@EnableMethodSecurity` enables `@PreAuthorize` / `@PostAuthorize` / `@PreFilter` / `@PostFilter`. SpEL has access to method parameters via `#name` and the principal via `authentication.principal`.
+
+## CORS
+
+```java
+@Bean
+CorsConfigurationSource corsConfig() {
+    var cfg = new CorsConfiguration();
+    cfg.setAllowedOrigins(List.of("https://app.example.com"));
+    cfg.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE"));
+    cfg.setAllowedHeaders(List.of("Authorization", "Content-Type"));
+    cfg.setAllowCredentials(true);
+    var source = new UrlBasedCorsConfigurationSource();
+    source.registerCorsConfiguration("/api/**", cfg);
+    return source;
+}
+```
+
+Then in the filter chain: `.cors(c -> c.configurationSource(corsConfig()))`.
+
+Never combine `setAllowedOrigins("*")` with `setAllowCredentials(true)` - the browser rejects it and Spring will refuse to start with both set.
+
+## CSRF
+
+Default to ON for browser-rendered forms and cookie-auth endpoints. Disable only for stateless API endpoints that authenticate via Bearer tokens or other non-cookie mechanisms.
+
+```java
+// Pure JSON API with JWT bearer: csrf off, sessions stateless
+.csrf(csrf -> csrf.disable())
+.sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+
+// Browser app with form login: csrf on (default), cookie repository
+.csrf(csrf -> csrf.csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse()))
+```
+
+## Password storage
+
+For local user accounts:
+
+```java
+@Bean
+PasswordEncoder passwordEncoder() {
+    return PasswordEncoderFactories.createDelegatingPasswordEncoder();
+}
+```
+
+The delegating encoder hashes new passwords with `bcrypt` by default and can verify older `{argon2}`, `{pbkdf2}`, `{scrypt}` prefixes - so existing hashes keep working through future migrations.
+
+For new applications consider `argon2` directly:
+
+```java
+@Bean
+PasswordEncoder passwordEncoder() {
+    return new Argon2PasswordEncoder(16, 32, 1, 65536, 2);
+}
+```
+
+## Test security
+
+```java
+@WebMvcTest(OrderController.class)
+class OrderControllerTest {
+
+    @Autowired MockMvc mvc;
+
+    @Test
+    @WithMockUser(roles = "ADMIN")
+    void adminCanDelete() throws Exception {
+        mvc.perform(delete("/api/orders/1"))
+           .andExpect(status().isNoContent());
+    }
+
+    @Test
+    void anonymousIsUnauthorized() throws Exception {
+        mvc.perform(get("/api/orders/1"))
+           .andExpect(status().isUnauthorized());
+    }
+}
+```
+
+`@WithMockUser`, `@WithUserDetails` cover the common test cases without spinning up an auth server. `@WithJwt` (Spring Security 6.3+, ships with Boot 3.3+) tests OAuth2 resource servers directly; on 3.2 use `SecurityMockMvcRequestPostProcessors.jwt()` instead.
+
+## Common mistakes to avoid
+
+- `@EnableGlobalMethodSecurity` (deprecated) - use `@EnableMethodSecurity`.
+- `.cors().and().csrf().disable()` (old chain-call style) - use the lambda DSL throughout.
+- Hand-signing JWTs with HMAC instead of using the Spring Authorization Server or a real IdP.
+- Storing passwords reversibly (`Base64`, `MD5`, `SHA-256`). Always use a slow KDF.
+- Returning the `Authentication` object from a controller (leaks credentials structure). Map to a DTO.

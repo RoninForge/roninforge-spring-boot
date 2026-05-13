@@ -1,0 +1,218 @@
+---
+description: "Spring Data JPA patterns for Spring Boot 3: entity design, transaction boundaries, fetch strategies, pagination, projections, JdbcClient for non-JPA queries, Testcontainers for integration."
+globs: ["**/*.java"]
+---
+
+# Spring Boot 3 Data Layer
+
+## Entity design
+
+```java
+@Entity
+@Table(name = "orders")
+public class Order {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(nullable = false)
+    private String sku;
+
+    @Column(nullable = false)
+    private int quantity;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "customer_id", nullable = false)
+    private Customer customer;
+
+    @CreationTimestamp
+    @Column(nullable = false, updatable = false)
+    private Instant createdAt;
+
+    protected Order() {}  // JPA requires no-arg
+
+    public Order(String sku, int quantity, Customer customer) {
+        this.sku = sku;
+        this.quantity = quantity;
+        this.customer = customer;
+    }
+
+    // getters; setters only where business rules permit
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof Order other)) return false;
+        return id != null && id.equals(other.id);
+    }
+
+    @Override
+    public int hashCode() { return Objects.hashCode(id); }
+}
+```
+
+Rules:
+- Default `@ManyToOne` and `@OneToOne` to `fetch = FetchType.LAZY`.
+- Equals and hashCode based on the **primary key only** - not all fields. Lombok `@Data` violates this.
+- `protected` no-arg constructor satisfies JPA without exposing it.
+- `@CreationTimestamp` / `@UpdateTimestamp` over manual `prePersist` hooks where they fit.
+
+## Transactions are on public methods of beans
+
+Spring's AOP proxies cannot intercept:
+- `private` methods
+- `final` methods
+- Calls via `this.method()` from inside the same bean
+
+```java
+// CORRECT
+@Service
+class OrderService {
+    @Transactional
+    public Order place(OrderRequest req) { ... }
+
+    @Transactional(readOnly = true)
+    public Page<Order> list(Pageable p) { ... }
+}
+```
+
+Mark read-only methods `@Transactional(readOnly = true)` - it disables dirty-checking and unlocks some database optimisations.
+
+## Pagination, never `findAll()` on user paths
+
+```java
+public interface OrderRepository extends JpaRepository<Order, Long> {
+    @EntityGraph(attributePaths = "customer")
+    Page<Order> findAllByStatus(OrderStatus status, Pageable pageable);
+}
+
+@GetMapping
+Page<OrderResponse> list(
+        @RequestParam(required = false) OrderStatus status,
+        @PageableDefault(size = 25, sort = "createdAt", direction = Sort.Direction.DESC) Pageable pageable) {
+    return repo.findAllByStatus(status, pageable).map(this::toResponse);
+}
+```
+
+`@PageableDefault` sets sensible defaults so callers do not need to pass `?page=0&size=25`.
+
+## Avoid N+1 with @EntityGraph or fetch joins
+
+```java
+// @EntityGraph - declarative, composable
+@EntityGraph(attributePaths = {"customer", "items"})
+Optional<Order> findById(Long id);
+
+// fetch join - explicit JPQL
+@Query("select o from Order o join fetch o.customer join fetch o.items where o.id = :id")
+Optional<Order> findByIdWithDetails(@Param("id") Long id);
+```
+
+For deep graphs use `@EntityGraph(type = LOAD)` to combine with default fetch settings. When loading a list with multiple collections, beware Cartesian product - use two queries, not a single fetch join.
+
+## Projections for read-only views
+
+When you only need a subset of columns, project directly to a record instead of loading the entity:
+
+```java
+public record OrderSummary(Long id, String sku, int quantity, Instant createdAt) {}
+
+public interface OrderRepository extends JpaRepository<Order, Long> {
+    @Query("select new com.example.OrderSummary(o.id, o.sku, o.quantity, o.createdAt) from Order o where o.customer.id = :customerId")
+    List<OrderSummary> findSummariesByCustomer(@Param("customerId") long customerId);
+}
+```
+
+This skips the entity load entirely and avoids the lazy/eager mess.
+
+## JdbcClient for SQL that JPA does not fit
+
+Boot 3.2+ ships `JdbcClient` - a fluent API over `JdbcTemplate`. Use it for ad-hoc reports, bulk operations, and anywhere SQL is clearer than JPQL.
+
+```java
+@Service
+class ReportService {
+    private final JdbcClient jdbc;
+    ReportService(JdbcClient jdbc) { this.jdbc = jdbc; }
+
+    public List<DailyOrderCount> dailyCounts(LocalDate from, LocalDate to) {
+        return jdbc.sql("""
+                select date(created_at) as day, count(*) as count
+                from orders
+                where created_at >= :from and created_at < :to
+                group by date(created_at)
+                order by day
+                """)
+            .param("from", from)
+            .param("to", to)
+            .query(DailyOrderCount.class)
+            .list();
+    }
+}
+
+public record DailyOrderCount(LocalDate day, long count) {}
+```
+
+## Testcontainers + @ServiceConnection
+
+```java
+@SpringBootTest
+@Testcontainers
+class OrderRepoIT {
+
+    @Container
+    @ServiceConnection
+    static PostgreSQLContainer<?> pg = new PostgreSQLContainer<>("postgres:16-alpine");
+
+    @Autowired OrderRepository repo;
+    @Autowired CustomerRepository customers;
+
+    @Test
+    void persists() {
+        var customer = customers.save(new Customer("Alice"));
+        var saved = repo.save(new Order("SKU-1", 3, customer));
+        assertThat(repo.findById(saved.getId())).isPresent();
+    }
+}
+```
+
+`@ServiceConnection` (Boot 3.1+) wires the container's JDBC URL, user, password into Spring's `DataSource` automatically. No `@DynamicPropertySource`.
+
+For a fast slice test on the repository alone:
+
+```java
+@DataJpaTest
+@Testcontainers
+@AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
+class OrderRepoSliceTest { ... }
+```
+
+`replace = NONE` keeps Boot from swapping the configured datasource for an embedded one.
+
+## Migrations live in code, never `ddl-auto: update`
+
+Flyway example:
+
+```
+src/main/resources/db/migration/
+  V1__create_orders.sql
+  V2__add_status_column.sql
+```
+
+```sql
+-- V1__create_orders.sql
+create table orders (
+    id bigserial primary key,
+    sku varchar(64) not null,
+    quantity int not null,
+    customer_id bigint not null references customers(id),
+    created_at timestamp with time zone not null default now()
+);
+
+create index idx_orders_customer on orders (customer_id);
+```
+
+Use Liquibase when you need cross-DB portability or YAML-shaped change sets. For most teams Flyway is simpler.
+
+`spring.jpa.hibernate.ddl-auto: validate` in every environment past local development.

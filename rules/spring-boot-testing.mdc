@@ -1,0 +1,193 @@
+---
+description: "Spring Boot 3 testing patterns: slice tests over @SpringBootTest, Testcontainers @ServiceConnection, @MockitoBean (not @MockBean), @RestClientTest, MockMvc and WebTestClient. Agent-requested."
+---
+
+# Spring Boot 3 Testing
+
+## Slice tests over full context
+
+Each annotation loads only what its slice needs - much faster than `@SpringBootTest`.
+
+| Annotation | Loads | When to use |
+|------------|-------|-------------|
+| `@WebMvcTest(Controller.class)` | Controllers, filters, advice, JSON converters | Test request mapping, validation, response shape |
+| `@DataJpaTest` | JPA, datasource, `EntityManager` | Repository queries, entity mappings |
+| `@JsonTest` | Jackson `ObjectMapper` | DTO serialisation |
+| `@RestClientTest(Client.class)` | RestClient + `MockRestServiceServer` | Outbound HTTP calls |
+| `@JdbcTest` | `JdbcTemplate`, `JdbcClient`, datasource | Raw SQL services |
+| `@SpringBootTest` | Full context | Integration / end-to-end |
+
+## @MockitoBean over @MockBean (Boot 3.4+)
+
+```java
+// CORRECT (Boot 3.4+)
+@MockitoBean
+OrderRepository repo;
+
+@MockitoSpyBean
+NotificationService notifications;
+
+// DEPRECATED
+@MockBean OrderRepository repo;
+@SpyBean   NotificationService notifications;
+```
+
+## Controller slice with MockMvc
+
+```java
+@WebMvcTest(OrderController.class)
+class OrderControllerTest {
+
+    @Autowired MockMvc mvc;
+    @Autowired ObjectMapper json;
+
+    @MockitoBean OrderService service;
+
+    @Test
+    @WithMockUser
+    void createsOrder() throws Exception {
+        var req = new OrderRequest("SKU-1", 3);
+        var resp = new OrderResponse(1L, "SKU-1", 3, Instant.now());
+        when(service.create(any())).thenReturn(resp);
+
+        mvc.perform(post("/api/orders")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(req)))
+           .andExpect(status().isCreated())
+           .andExpect(jsonPath("$.id").value(1));
+    }
+
+    @Test
+    @WithMockUser
+    void rejectsInvalidRequest() throws Exception {
+        mvc.perform(post("/api/orders")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"sku\":\"\",\"quantity\":0}"))
+           .andExpect(status().isBadRequest())
+           .andExpect(jsonPath("$.type").exists())  // ProblemDetail
+           .andExpect(jsonPath("$.errors").isArray());
+    }
+}
+```
+
+## Repository slice with Testcontainers
+
+```java
+@DataJpaTest
+@Testcontainers
+@AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
+class OrderRepositoryTest {
+
+    @Container
+    @ServiceConnection
+    static PostgreSQLContainer<?> pg = new PostgreSQLContainer<>("postgres:16-alpine");
+
+    @Autowired OrderRepository repo;
+    @Autowired TestEntityManager em;
+
+    @Test
+    void findsByCustomer() {
+        var c = em.persistAndFlush(new Customer("Alice"));
+        em.persistAndFlush(new Order("SKU-1", 1, c));
+        em.persistAndFlush(new Order("SKU-2", 2, c));
+
+        var page = repo.findAllByCustomerId(c.getId(), PageRequest.of(0, 10));
+
+        assertThat(page).hasSize(2);
+    }
+}
+```
+
+`@ServiceConnection` (Boot 3.1+) wires the container's JDBC URL, user, password into the `DataSource` automatically.
+
+## RestClient test with MockRestServiceServer
+
+```java
+@RestClientTest(PaymentClient.class)
+class PaymentClientTest {
+
+    @Autowired PaymentClient client;
+    @Autowired MockRestServiceServer server;
+
+    @Test
+    void chargesPayment() {
+        server.expect(requestTo("/charges"))
+              .andExpect(method(HttpMethod.POST))
+              .andRespond(withSuccess("{\"id\":\"ch_1\"}", MediaType.APPLICATION_JSON));
+
+        var result = client.charge(BigDecimal.valueOf(10));
+
+        assertThat(result.id()).isEqualTo("ch_1");
+        server.verify();
+    }
+}
+```
+
+## Full-context integration test
+
+When the slice is not enough (multi-service workflow, security with real filters, lifecycle hooks):
+
+```java
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@Testcontainers
+class OrderEndpointIT {
+
+    @Container @ServiceConnection
+    static PostgreSQLContainer<?> pg = new PostgreSQLContainer<>("postgres:16-alpine");
+
+    @LocalServerPort int port;
+    @Autowired TestRestTemplate http;  // or build a RestClient
+
+    @Test
+    void placesOrder() {
+        var resp = http.postForEntity("/api/orders",
+            new OrderRequest("SKU-1", 1), OrderResponse.class);
+        assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+    }
+}
+```
+
+`webEnvironment = RANDOM_PORT` starts the full server on a free port. `TestRestTemplate` is acceptable in tests (the deprecation applies to production code).
+
+## Assertions: AssertJ over Hamcrest
+
+```java
+// CORRECT - AssertJ, fluent, type-safe
+assertThat(orders).hasSize(3)
+                  .extracting(Order::getSku)
+                  .containsExactly("SKU-1", "SKU-2", "SKU-3");
+
+// older Hamcrest style
+assertThat(orders, hasSize(3));
+```
+
+Boot brings AssertJ via `spring-boot-starter-test`. Hamcrest is still available, but AssertJ is the default for new tests.
+
+## Test data factories, not literals everywhere
+
+```java
+class OrderFactory {
+    public static Order anOrder() { return anOrder(b -> {}); }
+    public static Order anOrder(Consumer<OrderBuilder> tweak) {
+        var b = new OrderBuilder()
+            .sku("SKU-DEFAULT")
+            .quantity(1)
+            .customer(CustomerFactory.aCustomer());
+        tweak.accept(b);
+        return b.build();
+    }
+}
+
+// in tests
+Order shipped = OrderFactory.anOrder(o -> o.status(OrderStatus.SHIPPED));
+```
+
+Each test communicates intent without re-stating defaults. The factory is the single place to update when a field becomes required.
+
+## What NOT to do
+
+- Do not use `@DirtiesContext` to "reset state between tests" - it kills slice-test performance. Use `@Transactional` on the test class (rolls back at end) or Testcontainers with a per-class container.
+- Do not mock the `DataSource` or `JdbcTemplate`. Use Testcontainers.
+- Do not run `@SpringBootTest` when `@WebMvcTest` or `@DataJpaTest` covers the case.
+- Do not assert against entity references after a transaction commits - use IDs.
+- Do not use `assertThrows(Exception.class, ...)` - narrow the type. AssertJ's `assertThatThrownBy` reads better.

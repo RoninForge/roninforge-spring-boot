@@ -1,0 +1,338 @@
+---
+description: "Spring Boot 3 anti-pattern detector. Catches javax.* imports, WebSecurityConfigurerAdapter, antMatchers(), field injection, RestTemplate, @Transactional on private, JPA entities returned from controllers, N+1 queries, @MockBean, @Data on @Entity, ddl-auto=update, secrets in application.properties."
+alwaysApply: true
+---
+
+# Spring Boot 3 Anti-Patterns
+
+Reject these in generated code. Each has a BAD example and the CORRECT replacement.
+
+## 1. `javax.*` imports (Boot 2 leftover)
+
+LLMs trained on Boot 2 code produce these constantly.
+
+```java
+// BAD
+import javax.persistence.Entity;
+import javax.validation.constraints.NotBlank;
+import javax.servlet.http.HttpServletRequest;
+
+// CORRECT
+import jakarta.persistence.Entity;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.servlet.http.HttpServletRequest;
+```
+
+## 2. Field injection with `@Autowired`
+
+```java
+// BAD - untestable without reflection, hides cycles, no `final`
+@Service
+class OrderService {
+    @Autowired private OrderRepo repo;
+}
+
+// CORRECT
+@Service
+class OrderService {
+    private final OrderRepo repo;
+    OrderService(OrderRepo repo) { this.repo = repo; }
+}
+```
+
+Single constructor: `@Autowired` is unnecessary. Multiple constructors: annotate exactly one.
+
+## 3. `WebSecurityConfigurerAdapter` (removed in Spring Security 6)
+
+```java
+// BAD - class no longer exists in Boot 3
+public class SecurityConfig extends WebSecurityConfigurerAdapter {
+    @Override
+    protected void configure(HttpSecurity http) throws Exception { ... }
+}
+
+// CORRECT
+@Configuration
+@EnableWebSecurity
+class SecurityConfig {
+    @Bean
+    SecurityFilterChain chain(HttpSecurity http) throws Exception {
+        return http
+            .authorizeHttpRequests(a -> a.anyRequest().authenticated())
+            .build();
+    }
+}
+```
+
+## 4. `antMatchers()` / `mvcMatchers()` (removed in Spring Security 6.x)
+
+```java
+// BAD
+.antMatchers("/api/**").authenticated()
+.mvcMatchers("/admin/**").hasRole("ADMIN")
+
+// CORRECT
+.requestMatchers("/api/**").authenticated()
+.requestMatchers("/admin/**").hasRole("ADMIN")
+```
+
+## 5. `new RestTemplate()` in new code
+
+```java
+// BAD - maintenance mode, will not get new features
+var rt = new RestTemplate();
+User u = rt.getForObject("/users/1", User.class);
+
+// CORRECT - RestClient (Boot 3.2+)
+var http = RestClient.create();
+User u = http.get().uri("/users/1").retrieve().body(User.class);
+```
+
+## 6. Catching `Exception` in `@ExceptionHandler`
+
+```java
+// BAD - swallows framework exceptions, breaks ProblemDetail handling
+@ExceptionHandler(Exception.class)
+ResponseEntity<String> handle(Exception e) {
+    return ResponseEntity.status(500).body(e.getMessage());
+}
+
+// CORRECT - narrow handlers, return ProblemDetail
+@ExceptionHandler(EntityNotFoundException.class)
+ProblemDetail handle(EntityNotFoundException e) {
+    return ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, e.getMessage());
+}
+```
+
+Spring's built-in `ResponseEntityExceptionHandler` handles framework exceptions correctly; do not subvert it with a `catch Exception` handler.
+
+## 7. `@Transactional` on private or self-invoked methods
+
+Spring's proxy-based AOP cannot intercept `private` methods or calls to `this.something()`.
+
+```java
+// BAD - inner() is never transactional
+@Service
+class Svc {
+    public void outer() { this.inner(); }
+    @Transactional private void inner() { ... }
+}
+
+// BAD - same problem, just public
+@Service
+class Svc {
+    public void outer() { this.inner(); }
+    @Transactional public void inner() { ... }  // bypassed
+}
+
+// CORRECT - put @Transactional on the public entry point
+@Service
+class Svc {
+    @Transactional public void outer() { inner(); }
+    private void inner() { ... }
+}
+```
+
+If you genuinely need cross-method transactions, split into two beans so the call goes through Spring's proxy.
+
+## 8. N+1 queries with JPA
+
+```java
+// BAD
+List<Order> orders = repo.findAll();
+orders.forEach(o -> log.info(o.getCustomer().getName()));  // 1 + N
+
+// CORRECT - @EntityGraph
+@EntityGraph(attributePaths = "customer")
+List<Order> findAll();
+
+// CORRECT - fetch join
+@Query("select o from Order o join fetch o.customer")
+List<Order> findAllWithCustomer();
+```
+
+## 9. `findAll()` without pagination on user-facing endpoints
+
+```java
+// BAD
+@GetMapping
+List<Order> all() { return repo.findAll(); }  // dumps the whole table
+
+// CORRECT
+@GetMapping
+Page<OrderResponse> all(Pageable pageable) {
+    return repo.findAll(pageable).map(orderMapper::toResponse);
+}
+```
+
+## 10. Returning JPA entities from controllers
+
+```java
+// BAD - lazy-loading during serialization, leaks schema, breaks on entity changes
+@GetMapping("/{id}")
+Order get(@PathVariable long id) { return repo.findById(id).orElseThrow(); }
+
+// CORRECT - record DTO
+record OrderResponse(long id, String sku, int quantity, Instant createdAt) {}
+
+@GetMapping("/{id}")
+OrderResponse get(@PathVariable long id) {
+    return repo.findById(id)
+        .map(o -> new OrderResponse(o.getId(), o.getSku(), o.getQuantity(), o.getCreatedAt()))
+        .orElseThrow();
+}
+```
+
+## 11. `@RequestMapping` for REST endpoints
+
+```java
+// BAD
+@RequestMapping(value = "/orders", method = RequestMethod.POST)
+public Order create(@RequestBody Order order) { ... }
+
+// CORRECT
+@PostMapping("/orders")
+public OrderResponse create(@RequestBody @Valid OrderRequest req) { ... }
+```
+
+Verb-specific annotations (`@GetMapping`, `@PostMapping`, `@PutMapping`, `@PatchMapping`, `@DeleteMapping`) are clearer and the default for REST.
+
+## 12. `@MockBean` (deprecated in Boot 3.4+)
+
+```java
+// BAD - deprecated since Boot 3.4
+@MockBean
+OrderRepository repo;
+
+// CORRECT
+@MockitoBean
+OrderRepository repo;
+```
+
+Same for `@SpyBean` -> `@MockitoSpyBean`.
+
+## 13. Lombok `@Data` on `@Entity` classes
+
+`@Data` generates `equals()` and `hashCode()` from all fields, which forces Hibernate to load lazy proxies during equality checks.
+
+```java
+// BAD
+@Entity
+@Data
+public class Order { ... }
+
+// CORRECT - hand-write equals/hashCode based on the primary key only,
+// or use @Getter + @Setter + custom equals/hashCode
+@Entity
+@Getter @Setter
+public class Order {
+    @Id private Long id;
+
+    @Override
+    public boolean equals(Object o) { ... }  // by id only
+    @Override
+    public int hashCode() { return Objects.hashCode(id); }
+}
+```
+
+## 14. `ddl-auto=update` / `create` in production
+
+```yaml
+# BAD
+spring.jpa.hibernate.ddl-auto: update
+
+# CORRECT
+spring.jpa.hibernate.ddl-auto: validate
+```
+
+Schema changes belong in Flyway (`db/migration/V1__init.sql`) or Liquibase. `update` is unsafe even in staging.
+
+## 15. Secrets in `application.properties` / `application.yml`
+
+```yaml
+# BAD - committed to git
+spring.datasource.password: hunter2
+stripe.api-key: sk_live_abc123
+
+# CORRECT - env vars or external config
+spring:
+  datasource:
+    password: ${DATABASE_PASSWORD}
+  config:
+    import: optional:configtree:/run/secrets/
+stripe:
+  api-key: ${STRIPE_API_KEY}
+```
+
+For Kubernetes / Docker secrets, mount under `/run/secrets/` and `import` the configtree.
+
+## 16. Mixing MVC and WebFlux stacks
+
+Putting both `spring-boot-starter-web` and `spring-boot-starter-webflux` in the same module forces Boot to autoconfigure the reactive stack silently. Pick one.
+
+## 17. `@ConfigurationProperties` without registration
+
+```java
+// BAD - silently null fields
+@ConfigurationProperties("app.mail")
+public record MailProps(String from) {}
+
+// CORRECT - either enable explicitly or use a scan
+@SpringBootApplication
+@EnableConfigurationProperties(MailProps.class)
+class App {}
+
+// or
+@SpringBootApplication
+@ConfigurationPropertiesScan
+class App {}
+```
+
+## 18. Eager fetch on `@ManyToOne` / `@OneToOne`
+
+JPA defaults `@ManyToOne` and `@OneToOne` to `FetchType.EAGER`, which forces a join on every entity load. Default to LAZY and fetch explicitly when you need it.
+
+```java
+// BAD
+@ManyToOne private Customer customer;
+
+// CORRECT
+@ManyToOne(fetch = FetchType.LAZY) private Customer customer;
+```
+
+Then use `@EntityGraph` or a fetch join when the customer is actually needed.
+
+## 19. `@Async` returning `void` without a return-type story
+
+`@Async` swallows exceptions when the method returns `void`. Return `CompletableFuture<T>` (or rely on virtual threads with `@Async`'s `SimpleAsyncTaskExecutor` configured by `spring.threads.virtual.enabled=true`).
+
+```java
+// BAD
+@Async public void sendEmail(String to) { mailer.send(to); }
+
+// CORRECT
+@Async public CompletableFuture<Boolean> sendEmail(String to) {
+    return CompletableFuture.completedFuture(mailer.send(to));
+}
+```
+
+With virtual threads enabled in Boot 3.2+, the dispatcher uses `SimpleAsyncTaskExecutor` backed by virtual threads automatically.
+
+## 20. Missing `@Validated` for method-level constraints
+
+```java
+// BAD - @NotBlank silently ignored
+@Service
+class UserService {
+    public User findByEmail(@NotBlank String email) { ... }
+}
+
+// CORRECT - class-level @Validated triggers method validation
+@Service
+@Validated
+class UserService {
+    public User findByEmail(@NotBlank String email) { ... }
+}
+```
+
+Controllers do not need `@Validated` on the class - `@Valid` on a `@RequestBody` already triggers Jakarta Validation via Spring's argument resolver.

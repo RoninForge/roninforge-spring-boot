@@ -1,0 +1,24 @@
+{
+  "name": "roninforge-spring-boot",
+  "version": "1.0.0",
+  "description": "Spring Boot 3.x rules for Cursor (3.2 - 3.5, Java 17/21). Enforces jakarta.* imports, constructor injection, SecurityFilterChain bean, RestClient over RestTemplate, DTOs as records, virtual threads, ProblemDetail responses, Testcontainers @ServiceConnection. Catches 20 Boot 2-era regressions including javax.* imports, WebSecurityConfigurerAdapter, antMatchers, field injection, and @Transactional on private methods.",
+  "author": {
+    "name": "RoninForge",
+    "url": "https://roninforge.org"
+  },
+  "homepage": "https://github.com/RoninForge/roninforge-spring-boot",
+  "repository": "https://github.com/RoninForge/roninforge-spring-boot",
+  "license": "MIT",
+  "keywords": [
+    "spring-boot",
+    "spring-boot-3",
+    "java",
+    "java-21",
+    "jakarta",
+    "spring-security",
+    "spring-data-jpa",
+    "virtual-threads",
+    "testcontainers",
+    "anti-patterns"
+  ]
+}

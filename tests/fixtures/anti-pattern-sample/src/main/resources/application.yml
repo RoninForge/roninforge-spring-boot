@@ -1,0 +1,21 @@
+# Anti-pattern sample. DO NOT use as a template.
+#
+# Violations:
+# - ddl-auto=update in default profile
+# - secrets committed in plain text
+# - antMatchers usage in security (see SecurityConfig.java)
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost/anti
+    username: app
+    password: hunter2
+  jpa:
+    hibernate:
+      ddl-auto: update
+  security:
+    user:
+      name: admin
+      password: admin123
+
+stripe:
+  api-key: sk_live_HARDCODED_BAD
